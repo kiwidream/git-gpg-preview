@@ -88,7 +88,7 @@ function run(argv) {
     // escapes) with no marker, marker-sign writes the rejection marker and then
     // sign, and sign-no-touch writes sign without the key ever confirming.
     const sequence = env.objectForKey('FAKE_DIALOG_DECISIONS');
-    if (sequence) {
+    if (sequence && !sequence.isNil()) {
         const state = ObjC.unwrap(env.objectForKey('FAKE_DIALOG_DECISION_STATE') || '');
         const index = state ? readText(state).split('\n').filter(Boolean).length : 0;
         if (state) append(state, 'x\n');
