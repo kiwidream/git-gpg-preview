@@ -3,6 +3,8 @@ tailscale/gpg/dialog helpers, driven by the real client, plus one run
 against real GnuPG with a disposable key."""
 import base64
 import concurrent.futures
+import errno
+import fcntl
 import json
 import importlib.util
 import os
@@ -1819,6 +1821,209 @@ class DialogLockTests(unittest.TestCase):
             # The lock file never exists empty: a holder's pid is visible immediately.
             with mod.DialogLock(lock):
                 self.assertEqual(lock.read_text().strip(), str(os.getpid()))
+
+    def test_a_held_directory_lock_does_not_outlast_the_deadline(self):
+        """Recovery is serialized by a flock on the lock's directory. An
+        acquirer stopped while it holds that flock must not keep another
+        waiting past its deadline."""
+        with tempfile.TemporaryDirectory() as name:
+            lock = Path(name) / 'dialog.lock'
+            lock.write_text('999999')      # stale: acquiring means recovering
+            answers = []
+            waiter = threading.Thread(daemon=True, target=lambda: answers.append(
+                remote.DialogLock(lock).acquire(time.monotonic() + 1)))
+            fd = os.open(name, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)     # the stopped acquirer
+                waiter.start()
+                waiter.join(10)
+                in_time = not waiter.is_alive()
+            finally:
+                os.close(fd)
+            waiter.join(10)
+            self.assertTrue(in_time, 'still waiting for the directory lock long after the deadline')
+            self.assertEqual(answers, [False], 'out of time, like any other acquire')
+            self.assertEqual(lock.read_text(), '999999', 'nothing was recovered meanwhile')
+            self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+            # With the directory lock free again the stale lock is recovered.
+            with remote.DialogLock(lock):
+                self.assertEqual(lock.read_text().strip(), str(os.getpid()))
+
+    def test_a_refused_directory_lock_is_the_services_own_error(self):
+        """Where the system will not give the flock at all, nobody is
+        admitted, and the requester reads one line that names the lock: a
+        RemoteError, which the service answers with, never a bare OSError,
+        which drops the connection."""
+        refusals = {'open': PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+                    'flock': OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))}
+        for call, refusal in refusals.items():
+            with self.subTest(refused=call), tempfile.TemporaryDirectory() as name:
+                lock = Path(name) / 'dialog.lock'
+                lock.write_text('999999')      # stale: acquiring means recovering
+                target = remote.os if call == 'open' else remote.fcntl
+                with unittest.mock.patch.object(target, call, side_effect=refusal), \
+                        self.assertRaises(remote.RemoteError) as caught:
+                    remote.DialogLock(lock).acquire(time.monotonic() + 5)
+                message = str(caught.exception)
+                self.assertIn(f'cannot lock {name} to recover the stale dialog lock dialog.lock', message)
+                self.assertIn(refusal.strerror, message)
+                self.assertNotIn('\n', message)
+                self.assertEqual(caught.exception.status, remote.EX_SOFTWARE, 'answered as a refusal, on one line of stderr')
+                self.assertEqual(lock.read_text(), '999999', 'nobody was admitted')
+                self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+
+    def test_a_lock_file_that_cannot_be_read_is_not_stale(self):
+        """Only an empty or malformed lock file is stale. One that cannot
+        be read says nothing about its owner, so the acquirer waits, at each
+        of its three reads: the first, the one repeated under the directory
+        lock, and the one of the file it has moved aside. It moves nothing
+        aside that it could not read first. Out of time, it does not answer
+        "busy", which would hide the cause: the refusal names the file.
+
+        With the first read's fix alone undone nobody is admitted either:
+        the read under the directory lock still refuses. Only the refusal
+        tells the two apart here, since the first read is where it is noted
+        that the file cannot be read."""
+        read_text = Path.read_text
+        mine = str(os.getpid())
+        for refused_from, content in ((1, mine), (2, '999999'), (3, '999999')):
+            with self.subTest(refused_from=refused_from), tempfile.TemporaryDirectory() as name:
+                lock = Path(name) / 'dialog.lock'
+                lock.write_text(content)
+                reads = []
+
+                def unreadable(path, *args, **kwargs):
+                    if path.name.startswith('dialog.lock'):
+                        reads.append(path.name)
+                        if len(reads) >= refused_from:
+                            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                    return read_text(path, *args, **kwargs)
+
+                waiter = remote.DialogLock(lock)
+                with unittest.mock.patch.object(Path, 'read_text', unreadable), \
+                        self.assertRaises(remote.RemoteError, msg='not the refusal that names the file') as caught:
+                    waiter.acquire(time.monotonic() + 0.7)
+                self.assertFalse(waiter.held, 'an unreadable lock file was taken for a dead owner\'s')
+                message = str(caught.exception)
+                self.assertIn(f'cannot read the dialog lock {lock} (Permission denied)', message)
+                self.assertNotIn('\n', message)
+                self.assertEqual(caught.exception.status, remote.EX_SOFTWARE, 'answered as a refusal, on one line of stderr')
+                moved = [read for read in reads if read.startswith('dialog.lock.stale.')]
+                self.assertEqual(reads[:2], ['dialog.lock'] * min(2, len(reads)), reads)
+                self.assertEqual(moved, reads[2:3] if refused_from == 3 else [], reads)
+                self.assertEqual(lock.read_text(), content, 'the lock file is where it was')
+                self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+
+    def test_a_read_that_fails_only_under_the_directory_lock_is_slept_on(self):
+        """Each wait sleeps between tries. Where the first read says stale
+        and the read repeated under the directory lock fails, every time,
+        the acquirer once went round without a sleep, a whole core until its
+        deadline."""
+        read_text = Path.read_text
+        with tempfile.TemporaryDirectory() as name:
+            lock = Path(name) / 'dialog.lock'
+            lock.write_text('999999')
+            reads = []
+
+            def second_read_fails(path, *args, **kwargs):
+                if path.name.startswith('dialog.lock'):
+                    reads.append(path.name)
+                    if len(reads) % 2 == 0:
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return read_text(path, *args, **kwargs)
+
+            with unittest.mock.patch.object(Path, 'read_text', second_read_fails):
+                acquired = remote.DialogLock(lock).acquire(time.monotonic() + 1)
+            self.assertFalse(acquired)
+            self.assertEqual(set(reads), {'dialog.lock'}, 'nothing was moved aside')
+            self.assertLessEqual(len(reads), 20, 'tries without a sleep between them')
+            self.assertEqual(lock.read_text(), '999999', 'the lock file is where it was')
+            self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+
+    def test_a_file_given_back_never_replaces_a_lock_taken_meanwhile(self):
+        """A file moved aside that cannot be read is given back. The path
+        was free while it was aside: an acquirer that linked its lock there
+        holds it, and giving the old file back over that lock would leave a
+        stale file under a live holder, for the next recovery to remove."""
+        read_text = Path.read_text
+        with tempfile.TemporaryDirectory() as name:
+            lock = Path(name) / 'dialog.lock'
+            lock.write_text('999999')
+            first, second = remote.DialogLock(lock), remote.DialogLock(lock)
+            moved = []
+
+            def taken_while_aside(path, *args, **kwargs):
+                if path.name.startswith('dialog.lock.stale.'):
+                    moved.append(path.name)
+                    if len(moved) == 1:
+                        # The first acquirer holds the stale file aside, and
+                        # the second links its lock onto the free path.
+                        self.assertTrue(second.acquire(time.monotonic() + 5))
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return read_text(path, *args, **kwargs)
+
+            with unittest.mock.patch.object(Path, 'read_text', taken_while_aside):
+                first.acquire(time.monotonic() + 1)
+            self.assertTrue(moved, 'the order this test forces was not met')
+            self.assertEqual((first.held, second.held), (False, True), 'two holders at once')
+            self.assertEqual(lock.read_text(), str(os.getpid()), 'the newer lock stands')
+            self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+            second.release()
+            self.assertEqual([p.name for p in Path(name).iterdir()], [], 'released')
+
+    def test_a_moved_file_that_cannot_be_read_is_given_back_and_slept_on(self):
+        """Where only the read of the file moved aside fails, every time,
+        the file goes back to the lock's path each time, and the acquirer
+        sleeps between tries like every other wait."""
+        read_text = Path.read_text
+        with tempfile.TemporaryDirectory() as name:
+            lock = Path(name) / 'dialog.lock'
+            lock.write_text('999999')
+            moved = []
+
+            def moved_file_unreadable(path, *args, **kwargs):
+                if path.name.startswith('dialog.lock.stale.'):
+                    moved.append(path.name)
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return read_text(path, *args, **kwargs)
+
+            with unittest.mock.patch.object(Path, 'read_text', moved_file_unreadable):
+                acquired = remote.DialogLock(lock).acquire(time.monotonic() + 1)
+            self.assertFalse(acquired)
+            self.assertGreaterEqual(len(moved), 1)
+            self.assertLessEqual(len(moved), 10, 'tries without a sleep between them')
+            self.assertEqual(lock.read_text(), '999999', 'the file was given back')
+            self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+
+    def test_a_symbolic_link_to_nothing_at_the_lock_path_is_slept_on(self):
+        """link() finds the path taken and the read finds no file. That is
+        not a lock just released: the acquirer waits for it as for a file it
+        cannot read, with a sleep between tries, and its refusal names it."""
+        with tempfile.TemporaryDirectory() as name:
+            lock = Path(name) / 'dialog.lock'
+            lock.symlink_to(Path(name) / 'nothing')
+            waiter = remote.DialogLock(lock)
+            with unittest.mock.patch.object(remote.os, 'link', wraps=os.link) as link, \
+                    self.assertRaises(remote.RemoteError) as caught:
+                waiter.acquire(time.monotonic() + 1)
+            self.assertFalse(waiter.held)
+            self.assertLessEqual(link.call_count, 10, 'tries without a sleep between them')
+            self.assertIn(f'cannot read the dialog lock {lock} (a symbolic link to nothing)', str(caught.exception))
+            self.assertTrue(lock.is_symlink(), 'the link is where it was')
+            self.assertEqual([p.name for p in Path(name).iterdir()], ['dialog.lock'], 'no private files left behind')
+
+    def test_an_empty_or_malformed_lock_file_is_stale(self):
+        # The last three are numbers no process has for a pid. kill() reads
+        # -1 as every process it may signal, which is never nobody.
+        for content in ('', '\n', 'not a pid', str(2 ** 31), str(2 ** 64), '-1'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as name:
+                lock = Path(name) / 'dialog.lock'
+                lock.write_text(content)
+                taken = remote.DialogLock(lock)
+                self.assertTrue(taken.acquire(time.monotonic() + 5), 'nobody owns it, yet it was waited for')
+                self.assertEqual(lock.read_text().strip(), str(os.getpid()))
+                taken.release()
+                self.assertEqual([p.name for p in Path(name).iterdir()], [], 'released, and no private files left behind')
 
 
 @unittest.skipUnless(shutil.which('gpg'), 'real gpg not installed')
