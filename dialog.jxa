@@ -6,14 +6,15 @@ function unwrap(value) {
 
 function readText(path) {
     const data = $.NSData.dataWithContentsOfFile(path);
-    if (!data) {
+    // JXA can wrap Objective-C nil in a truthy JavaScript object.
+    if (!data || data.isNil()) {
         throw new Error('Unable to read review data.');
     }
     let text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
-    if (!text) {
+    if (!text || text.isNil()) {
         text = $.NSString.alloc.initWithDataEncoding(data, $.NSISOLatin1StringEncoding);
     }
-    if (!text) {
+    if (!text || text.isNil()) {
         throw new Error('Unable to decode review data.');
     }
     return unwrap(text);

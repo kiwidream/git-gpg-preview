@@ -1353,7 +1353,7 @@ for signal in INT:130:5 TERM:143:5 TERM:143:8:wedged; do
     done
     [[ -s "$FAKE_GPG_CALL_DIR/touch-at-start" ]] || fail "SIG${signal%:*} after Sign: GPG never started"
     # The signing GPG, named by its payload file, until it records its call.
-    signal_gpg=$(ls -t "$FAKE_GPG_CALL_DIR"/*.stdin | head -n 1)
+    signal_gpg=$(ls -t "$FAKE_GPG_CALL_DIR"/*.stdin | sed -n '1p')
     signal_gpg=${signal_gpg##*/}
     signal_sent=$SECONDS
     kill -s "${signal%:*}" "$signal_pid"
@@ -1436,7 +1436,7 @@ for no_ps_case in denied-ps inherited-pid; do
     waited=0
     if [[ "$no_ps_case" == denied-ps ]]; then
         while [[ ! -s "$FAKE_GPG_CALL_DIR/touch-at-start" && "$waited" -lt 100 ]]; do sleep 0.1; waited=$((waited + 1)); done
-        signal_gpg=$(ls -t "$FAKE_GPG_CALL_DIR"/*.stdin | head -n 1)
+        signal_gpg=$(ls -t "$FAKE_GPG_CALL_DIR"/*.stdin | sed -n '1p')
         signal_gpg=${signal_gpg##*/}
     else
         while ! grep -q '^start ' "$FAKE_DIALOG_LOG" && [[ "$waited" -lt 100 ]]; do sleep 0.1; waited=$((waited + 1)); done

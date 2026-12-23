@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -696,27 +697,44 @@ class DialogLock:
     def _alive(pid: int) -> bool:
         try:
             os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
+        except (ProcessLookupError, OverflowError):
+            return False                  # dead, or no pid at all: too large for the system
         except PermissionError:
             return True
         return True
 
+    @staticmethod
+    def _owner(path: Path) -> int:
+        """The pid in a lock file. 0 for an empty or malformed file, and
+        for a number of zero or below, as shlock has it: no acquirer writes
+        one, so nobody owns it. A file that cannot be read says nothing
+        about its owner, and that OSError is the caller's."""
+        try:
+            return max(int(path.read_text().strip() or '0'), 0)
+        except ValueError:
+            return 0
+
     def acquire(self, deadline: float | None = None) -> bool:
         """Waits for the lock, until DEADLINE (time.monotonic()) when given:
-        False once that has passed, even if the lock is free by then."""
+        False once that has passed, even if the lock is free by then. Where
+        the wait was for a lock file that cannot be read, RemoteError, which
+        names the file: "busy" would hide what has to be put right."""
         # The pid is written to a private file first and linked onto the lock
         # path: link() is atomic and fails if the lock exists, so the lock
-        # file is never seen empty. A stale lock is claimed by renaming it to a
-        # private name before its owner is re-read, so two acquirers can never
-        # both decide it is stale and both proceed.
+        # file is never seen empty. A stale lock is removed by _remove_stale.
         pid = os.getpid()
         mine = self.path.with_name(f'{self.path.name}.{pid}.{os.urandom(4).hex()}')
         mine.write_text(str(pid))
         mine.chmod(0o600)
+        unreadable = None
         try:
             while True:
                 if deadline is not None and time.monotonic() >= deadline:
+                    if unreadable is not None:
+                        reason = ('a symbolic link to nothing' if isinstance(unreadable, FileNotFoundError)
+                                  else unreadable.strerror or unreadable)
+                        raise RemoteError(f'cannot read the dialog lock {self.path} ({reason}), '
+                                          f'so its owner is unknown; refusing to sign')
                     return False
                 try:
                     os.link(mine, self.path)
@@ -726,33 +744,103 @@ class DialogLock:
                     self.held = True
                     return True
                 try:
-                    owner = int(self.path.read_text().strip() or '0')
-                except (OSError, ValueError):
-                    owner = 0
+                    owner = self._owner(self.path)
+                    unreadable = None
+                except OSError as exc:
+                    if isinstance(exc, FileNotFoundError) and not self.path.is_symlink():
+                        continue              # released meanwhile: link again
+                    # Unreadable is not stale, and a symbolic link to nothing
+                    # is not gone, as shlock has it too: wait.
+                    unreadable = exc
+                    time.sleep(0.2)
+                    continue
                 if owner and self._alive(owner):
                     time.sleep(0.2)
                     continue
-                claim = self.path.with_name(f'{self.path.name}.stale.{pid}.{os.urandom(4).hex()}')
-                try:
-                    os.rename(self.path, claim)   # atomic: only one acquirer gets the stale file
-                except FileNotFoundError:
-                    continue
-                try:
-                    still = int(claim.read_text().strip() or '0')
-                except (OSError, ValueError):
-                    still = 0
-                if still and self._alive(still) and still != owner:
-                    # The file was replaced by a live owner between our read
-                    # and the rename: give it back and wait.
-                    try:
-                        os.rename(claim, self.path)
-                    except OSError:
-                        pass
+                if not self._remove_stale(pid):
                     time.sleep(0.2)
-                    continue
-                claim.unlink(missing_ok=True)
         finally:
             mine.unlink(missing_ok=True)
+
+    def _remove_stale(self, pid: int) -> bool:
+        """Removes the lock file if its owner is dead, and only then. False
+        when there is something to wait for, another acquirer's recovery or a
+        file that cannot be read: the caller sleeps and comes back.
+
+        The caller's read of the owner is old by the time it acts on it:
+        another acquirer may have removed that stale file and linked its own,
+        live one. Moving a live lock aside to look at it leaves the path free
+        for a third acquirer, and that is two holders. So one acquirer at a
+        time recovers, under flock() on the lock's directory (nothing to leave
+        behind, and the kernel drops it if we die), and it reads the owner
+        again there: no other acquirer of this class can remove a file read
+        as stale under the flock, since its owner is dead and every other
+        recovery here is refused the flock. The flock is tried, never waited
+        for: an acquirer stopped in its recovery must not hold another past
+        its deadline. Where the system refuses the flock itself, nobody is
+        admitted: RemoteError.
+
+        The wrapper's shlock is not held off by any of this: it knows nothing
+        of the flock. Apple's published shlock removes a stale lock in steps.
+        It reads the owner, leaves a file with a second link alone, links a
+        second name of its own to the file, checks that the path is still
+        that file with exactly that one extra link, and unlinks the path. If
+        we recover the stale lock and link our own between that check and
+        that unlink, shlock unlinks our live lock and links its own: two
+        holders. It takes a stale lock, a local wrapper and this service in
+        the same instant. Two shlocks are kept apart because each sees the
+        other's extra link. shlock does not see us, since our rename adds no
+        link, and we do not look for its link. Making shlock's own check
+        here, in place of the rename, is how this is closed from the
+        service's side. It is not done here."""
+        try:
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise self._refused(exc) from exc
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            except OSError as exc:
+                raise self._refused(exc) from exc
+            try:
+                owner = self._owner(self.path)
+            except FileNotFoundError:
+                return True               # released meanwhile: the caller links again
+            except OSError:
+                return False              # unreadable now: not ours to remove
+            if owner and self._alive(owner):
+                return True               # taken over meanwhile, by a live owner
+            claim = self.path.with_name(f'{self.path.name}.stale.{pid}.{os.urandom(4).hex()}')
+            try:
+                os.rename(self.path, claim)
+            except FileNotFoundError:
+                return True
+            try:
+                still = self._owner(claim)
+            except OSError:
+                still = None              # unreadable now: no longer ours to judge
+            if still is None or (still and self._alive(still) and still != owner):
+                # Only shlock, which does not take the flock, can have put a
+                # live owner here since the read above. It is given back,
+                # and so is a file that can no longer be read: with a link,
+                # which never overwrites. The path was free while we held
+                # the file, and a lock linked there since is live and stands.
+                try:
+                    os.link(claim, self.path)
+                except OSError:
+                    pass
+                claim.unlink(missing_ok=True)
+                return still is not None  # an unreadable file is waited for
+            claim.unlink(missing_ok=True)
+            return True
+        finally:
+            os.close(fd)                  # and with it the flock
+
+    def _refused(self, exc: OSError) -> RemoteError:
+        return RemoteError(f'cannot lock {self.path.parent} to recover the stale dialog lock '
+                           f'{self.path.name}: {exc.strerror or exc}; refusing to sign')
 
     def release(self) -> None:
         if not self.held:
